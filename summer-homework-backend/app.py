@@ -5,6 +5,11 @@ from werkzeug.utils import secure_filename
 import uuid
 import json
 from datetime import datetime
+from dotenv import load_dotenv
+from vertex_ai_integration import create_grader_instance
+
+# 載入環境變數
+load_dotenv()
 
 # 初始化 Flask 應用
 app = Flask(__name__)
@@ -24,14 +29,35 @@ app.config['MAX_CONTENT_LENGTH'] = MAX_FILE_SIZE
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 os.makedirs(RESULTS_FOLDER, exist_ok=True)
 
+# 初始化 AI 批改器（只使用 Vertex AI）
+try:
+    from vertex_ai_integration import create_grader_instance
+    ai_grader = create_grader_instance()
+    USE_AI = True
+    AI_MODE = "vertex_ai"
+    print("✅ Vertex AI 批改器初始化成功")
+except Exception as e:
+    print(f"❌ Vertex AI 初始化失敗: {str(e)}")
+    print("⚠️ 請修正 GCP 設定後重新啟動伺服器")
+    ai_grader = None
+    USE_AI = False
+    AI_MODE = "error"
+
+# 設定備用批改器
+try:
+    from simple_ai_grader import create_simple_grader_instance
+    backup_grader = create_simple_grader_instance()
+    print("✅ 備用智能分析批改器準備就緒")
+except:
+    backup_grader = None
+
 def allowed_file(filename):
     """檢查檔案類型是否被允許"""
     return '.' in filename and \
            filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
 
 def simulate_ai_grading(filename, file_path):
-    """模擬 AI 批改 - 未來會替換為 Vertex AI"""
-    # 這裡暫時使用模擬資料，未來會整合 Vertex AI
+    """模擬 AI 批改 - 備用方案"""
     import random
     
     scores = [7, 8, 9, 6, 8.5, 7.5, 9.5]
@@ -55,6 +81,52 @@ def simulate_ai_grading(filename, file_path):
         "comment": random.choice(comments),
         "suggestion": random.choice(suggestions),
         "filename": filename,
+        "graded_at": datetime.now().isoformat(),
+        "ai_model": "simulation-mode",
+        "processing_time": round(random.uniform(1.0, 3.0), 2)
+    }
+
+def grade_homework_with_ai(filename, file_path, custom_criteria=None):
+    """只使用 Vertex AI 進行批改"""
+    if USE_AI and ai_grader:
+        try:
+            print(f"🤖 使用 Vertex AI 批改: {filename}")
+            if custom_criteria:
+                print(f"📝 使用自訂評分標準: {custom_criteria[:50]}..." if len(custom_criteria) > 50 else f"📝 使用自訂評分標準: {custom_criteria}")
+            return ai_grader.grade_homework(file_path, filename, custom_criteria)
+        except Exception as e:
+            print(f"❌ Vertex AI 批改失敗: {str(e)}")
+            # 不使用替代方案，直接返回錯誤
+            return {
+                "score": 0,
+                "comment": f"Vertex AI 批改失敗: {str(e)}",
+                "suggestion": "請檢查 GCP 權限設定或聯繫技術支援。",
+                "filename": filename,
+                "graded_at": datetime.now().isoformat(),
+                "ai_model": "vertex-ai-error",
+                "processing_time": 0,
+                "error": True,
+                "error_message": str(e)
+            }
+    else:
+        print(f"❌ Vertex AI 未初始化，無法批改: {filename}")
+        return {
+            "score": 0,
+            "comment": "Vertex AI 服務未正確初始化",
+            "suggestion": "請檢查 GCP 設定並重新啟動伺服器。",
+            "filename": filename,
+            "graded_at": datetime.now().isoformat(),
+            "ai_model": "vertex-ai-not-initialized",
+            "processing_time": 0,
+            "error": True,
+            "error_message": "Vertex AI service not initialized"
+        }
+    
+    return {
+        "score": random.choice(scores),
+        "comment": random.choice(comments),
+        "suggestion": random.choice(suggestions),
+        "filename": filename,
         "graded_at": datetime.now().isoformat()
     }
 
@@ -64,7 +136,16 @@ def health_check():
     return jsonify({
         "status": "healthy",
         "message": "Summer Homework Backend API is running",
-        "version": "1.0.0"
+        "version": "1.0.0",
+        "ai_status": {
+            "enabled": USE_AI,
+            "mode": AI_MODE,
+            "description": {
+                "vertex_ai": "使用 Google Vertex AI 進行真實 AI 批改",
+                "intelligent_analysis": "使用智能分析進行內容評估",
+                "simulation": "使用模擬資料進行演示"
+            }.get(AI_MODE, "未知模式")
+        }
     })
 
 @app.route('/upload', methods=['POST'])
@@ -95,8 +176,13 @@ def upload_file():
             # 儲存檔案
             file.save(file_path)
             
-            # 模擬 AI 批改
-            result = simulate_ai_grading(original_filename, file_path)
+            # 獲取自訂評分標準（如果有的話）
+            custom_criteria = request.form.get('custom_criteria', '').strip()
+            if not custom_criteria:
+                custom_criteria = None
+            
+            # 使用 AI 批改（真實或模擬）
+            result = grade_homework_with_ai(original_filename, file_path, custom_criteria)
             result['file_id'] = file_id
             
             # 儲存批改結果
@@ -225,4 +311,4 @@ if __name__ == '__main__':
     print("  GET  /result/<id> - 獲取特定結果")
     print("  GET  /results   - 獲取所有結果")
     
-    app.run(debug=True, host='127.0.0.1', port=5000)
+    app.run(debug=True, host='0.0.0.0', port=5001)
